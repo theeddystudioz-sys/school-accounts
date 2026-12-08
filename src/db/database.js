@@ -142,7 +142,80 @@ function migrate() {
       created_by TEXT NOT NULL DEFAULT 'clerk'
     );
     CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_log(entity_type, entity_id);
+
+    CREATE TABLE IF NOT EXISTS capitation (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      academic_year TEXT NOT NULL,
+      term INTEGER NOT NULL, -- 1,2,3
+      amount REAL NOT NULL,
+      received_at TEXT NOT NULL, -- ISO date/time
+      reference TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_by TEXT NOT NULL DEFAULT 'clerk'
+    );
+    CREATE INDEX IF NOT EXISTS idx_capitation_year ON capitation(academic_year, received_at);
+
+    CREATE TABLE IF NOT EXISTS cash_counts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      count_date TEXT NOT NULL, -- YYYY-MM-DD
+      expected_cash REAL NOT NULL DEFAULT 0,
+      counted_cash REAL NOT NULL DEFAULT 0,
+      variance REAL NOT NULL DEFAULT 0,
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      created_by TEXT NOT NULL DEFAULT 'clerk'
+    );
+    CREATE INDEX IF NOT EXISTS idx_cash_counts_date ON cash_counts(count_date);
   `);
+}
+
+// Sum billed charges, adjustments and valid payments for a student.
+// Optionally scoped to one term. Balance = charges - adjustments - paid.
+function computeBalance({ studentId, academicYear, term = null }) {
+  const year = academicYear || getSetting('academic_year');
+  const termClause = term ? 'AND term = @term' : '';
+  const params = { studentId, year, term: term ? Number(term) : undefined };
+  const charges = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM student_charges WHERE student_id=@studentId AND academic_year=@year ${termClause}`).get(params).total;
+  const adjustments = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM adjustments WHERE student_id=@studentId AND academic_year=@year ${termClause}`).get(params).total;
+  const paid = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM payments WHERE student_id=@studentId AND academic_year=@year ${termClause} AND is_void=0`).get(params).total;
+  return { charges, adjustments, paid, balance: charges - adjustments - paid };
+}
+
+// Insert a fee payment: allocates the next receipt number, keeps the counter
+// moving and returns the balance after the payment. All in one transaction.
+function createPayment(payload) {
+  const tx = db.transaction(() => {
+    const year = payload.academic_year || getSetting('academic_year');
+    const term = Number(payload.term || getSetting('current_term') || 1);
+    const nextNo = Number(getSetting('next_receipt_no', '1'));
+    const info = db.prepare(`
+      INSERT INTO payments (receipt_no, student_id, academic_year, term, amount, payment_mode, mpesa_code, reference, note, paid_at, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      nextNo,
+      payload.student_id,
+      year,
+      term,
+      Number(payload.amount),
+      payload.payment_mode,
+      String(payload.mpesa_code || '').trim(),
+      String(payload.reference || '').trim(),
+      String(payload.note || '').trim(),
+      payload.paid_at || new Date().toISOString(),
+      payload.created_by || getSetting('clerk_name', 'Accounts Clerk')
+    );
+    setSetting('next_receipt_no', String(nextNo + 1));
+    const { balance } = computeBalance({ studentId: payload.student_id, academicYear: year, term });
+    logAudit({
+      action: 'payment.create',
+      entityType: 'payment',
+      entityId: info.lastInsertRowid,
+      details: { receipt_no: nextNo, student_id: payload.student_id, amount: Number(payload.amount), payment_mode: payload.payment_mode, term, academic_year: year },
+    });
+    return { id: info.lastInsertRowid, receipt_no: nextNo, balance_after: balance };
+  });
+  return tx();
 }
 
 function getSetting(key, defaultValue = null) {
@@ -167,6 +240,7 @@ function seedDefaults() {
     theme: 'light', // light | dark
     pin_hash: '', // empty means no PIN set yet
     next_receipt_no: '1',
+    capitation_rate_per_student: '0', // government capitation expected per student per year
     expense_categories: JSON.stringify([
       'Food', 'Transport', 'Repairs & Maintenance', 'Stationery', 'Utilities',
       'Salaries', 'Exam Materials', 'Cleaning', 'Other'
@@ -193,4 +267,6 @@ module.exports = {
   getSetting,
   setSetting,
   logAudit,
+  computeBalance,
+  createPayment,
 };

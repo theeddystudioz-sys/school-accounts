@@ -10,8 +10,12 @@ Built with **Electron + SQLite** (local `better-sqlite3` database).
 - Record fee payments (Cash / M-Pesa / Bank), auto balance, printable receipt
 - Record expenses (cashbook money-out)
 - Cashbook view (money in/out by day) with void support
+- Adjustments (waivers, discounts, bursaries) per student/term
+- Capitation tracking (government funds expected vs received)
+- End-of-day cash count with variance
+- Audit log viewer (every recorded action)
 - Reports: arrears, cleared students, collections, expenses, student statement
-- Local PIN lock
+- Local PIN lock (salted PBKDF2 hash)
 - Backup to folder/flash drive and restore (auto-backup on close)
 
 ## Run (development)
@@ -24,6 +28,19 @@ npm start
 ```bash
 npx electron-builder install-app-deps
 ```
+
+If `npm install` fails while compiling `better-sqlite3` (e.g. no C++ build tools), install without scripts and rebuild for Electron:
+```bash
+npm install --ignore-scripts
+npx electron-builder install-app-deps
+node node_modules/electron/install.js
+```
+
+## Run tests
+```bash
+npm test
+```
+Tests run inside Electron (`electron test/run.js`) because the native SQLite module is built for Electron's ABI.
 
 ## Build Windows .exe
 On Windows (or a configured build environment):

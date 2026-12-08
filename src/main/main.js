@@ -2,7 +2,7 @@ const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const { initDatabase, getDb, getSetting, setSetting, logAudit } = require('../db/database');
+const { initDatabase, getDb, getSetting, setSetting, logAudit, computeBalance, createPayment } = require('../db/database');
 
 let mainWindow;
 
@@ -35,8 +35,28 @@ function createWindow() {
   });
 }
 
-function hashPin(pin) {
-  return crypto.createHash('sha256').update(String(pin)).digest('hex');
+const PIN_ITERATIONS = 120000;
+
+// Salted PBKDF2 hash. Format: pbkdf2$<iterations>$<salt hex>$<hash hex>
+function hashPin(pin, salt = crypto.randomBytes(16).toString('hex')) {
+  const hash = crypto.pbkdf2Sync(String(pin), salt, PIN_ITERATIONS, 32, 'sha256').toString('hex');
+  return `pbkdf2$${PIN_ITERATIONS}$${salt}$${hash}`;
+}
+
+// Verifies a PIN against the stored hash. Also accepts the legacy unsalted
+// sha256 format and transparently upgrades it to PBKDF2 on a successful match.
+function verifyPinHash(pin, stored) {
+  if (!stored) return true; // no pin set
+  if (stored.startsWith('pbkdf2$')) {
+    const [, iterations, salt, hash] = stored.split('$');
+    const candidate = crypto.pbkdf2Sync(String(pin), salt, Number(iterations), 32, 'sha256');
+    const expected = Buffer.from(hash, 'hex');
+    return candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
+  }
+  const legacy = crypto.createHash('sha256').update(String(pin)).digest('hex');
+  const ok = legacy === stored;
+  if (ok) setSetting('pin_hash', hashPin(pin));
+  return ok;
 }
 
 function autoBackup() {
@@ -59,6 +79,15 @@ function autoBackup() {
       }
     })
     .catch((err) => console.error('Backup error:', err));
+}
+
+// Expected cash in the drawer for a day: cash payments received minus cash expenses paid.
+function expectedCash(date) {
+  const db = getDb();
+  const day = date || new Date().toISOString().slice(0, 10);
+  const cashIn = db.prepare(`SELECT COALESCE(SUM(amount),0) as t FROM payments WHERE date(paid_at)=date(?) AND is_void=0 AND payment_mode='Cash'`).get(day).t;
+  const cashOut = db.prepare(`SELECT COALESCE(SUM(amount),0) as t FROM expenses WHERE date(expense_date)=date(?) AND is_void=0 AND payment_mode='Cash'`).get(day).t;
+  return { date: day, expected: cashIn - cashOut, cashIn, cashOut };
 }
 
 function registerIpc() {
@@ -109,13 +138,12 @@ function registerIpc() {
 
   ipcMain.handle('auth:verifyPin', (_e, { pin }) => {
     const stored = getSetting('pin_hash', '');
-    if (!stored) return true; // no pin set
-    return stored === hashPin(pin);
+    return verifyPinHash(pin, stored);
   });
 
   ipcMain.handle('auth:changePin', (_e, { oldPin, newPin }) => {
     const stored = getSetting('pin_hash', '');
-    if (stored && stored !== hashPin(oldPin)) throw new Error('Old PIN is incorrect');
+    if (stored && !verifyPinHash(oldPin, stored)) throw new Error('Old PIN is incorrect');
     if (!newPin || String(newPin).length < 4) throw new Error('New PIN must be at least 4 digits');
     setSetting('pin_hash', hashPin(newPin));
     logAudit({ action: 'auth.changePin', entityType: 'auth', details: {} });
@@ -183,16 +211,7 @@ function registerIpc() {
 
   // Balance summary for a student
   ipcMain.handle('students:balance', (_e, { studentId, academicYear, term }) => {
-    const db = getDb();
-    const year = academicYear || getSetting('academic_year');
-    const termVal = term || null;
-    const termClause = termVal ? 'AND term = @term' : '';
-    const params = { studentId, year, term: termVal ? Number(termVal) : undefined };
-
-    const charges = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM student_charges WHERE student_id=@studentId AND academic_year=@year ${termClause}`).get(params).total;
-    const adjustments = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM adjustments WHERE student_id=@studentId AND academic_year=@year ${termClause}`).get(params).total;
-    const paid = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM payments WHERE student_id=@studentId AND academic_year=@year ${termClause} AND is_void=0`).get(params).total;
-    return { charges, adjustments, paid, balance: charges - adjustments - paid };
+    return computeBalance({ studentId, academicYear, term });
   });
 
   // Fee templates
@@ -276,7 +295,6 @@ function registerIpc() {
   });
 
   ipcMain.handle('payments:create', (_e, payload) => {
-    const db = getDb();
     const amount = Number(payload.amount);
     if (!payload.student_id) throw new Error('Student is required');
     if (!(amount > 0)) throw new Error('Amount must be greater than 0');
@@ -284,47 +302,7 @@ function registerIpc() {
     if (payload.payment_mode === 'M-Pesa' && !String(payload.mpesa_code || '').trim()) {
       throw new Error('M-Pesa code is required for M-Pesa payments');
     }
-    const year = payload.academic_year || getSetting('academic_year');
-    const term = Number(payload.term || getSetting('current_term') || 1);
-    const paidAt = payload.paid_at || new Date().toISOString();
-
-    const tx = db.transaction(() => {
-      const nextNo = Number(getSetting('next_receipt_no', '1'));
-      const info = db.prepare(`
-        INSERT INTO payments (receipt_no, student_id, academic_year, term, amount, payment_mode, mpesa_code, reference, note, paid_at, created_by)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        nextNo,
-        payload.student_id,
-        year,
-        term,
-        amount,
-        payload.payment_mode,
-        String(payload.mpesa_code || '').trim(),
-        String(payload.reference || '').trim(),
-        String(payload.note || '').trim(),
-        paidAt,
-        payload.created_by || getSetting('clerk_name', 'Accounts Clerk')
-      );
-      setSetting('next_receipt_no', String(nextNo + 1));
-
-      // compute balance after
-      const charges = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM student_charges WHERE student_id=? AND academic_year=? AND term=?`).get(payload.student_id, year, term).total;
-      const adjustments = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM adjustments WHERE student_id=? AND academic_year=? AND term=?`).get(payload.student_id, year, term).total;
-      const paid = db.prepare(`SELECT COALESCE(SUM(amount),0) as total FROM payments WHERE student_id=? AND academic_year=? AND term=? AND is_void=0`).get(payload.student_id, year, term).total;
-      const balance = charges - adjustments - paid;
-
-      logAudit({
-        action: 'payment.create',
-        entityType: 'payment',
-        entityId: info.lastInsertRowid,
-        details: { receipt_no: nextNo, student_id: payload.student_id, amount, payment_mode: payload.payment_mode, term, academic_year: year }
-      });
-
-      return { id: info.lastInsertRowid, receipt_no: nextNo, balance_after: balance };
-    });
-
-    return tx();
+    return createPayment({ ...payload, amount });
   });
 
   ipcMain.handle('payments:void', (_e, { paymentId, reason }) => {
@@ -478,6 +456,201 @@ function registerIpc() {
     const adjustments = db.prepare('SELECT * FROM adjustments WHERE student_id=? AND academic_year=? ORDER BY term, id').all(studentId, year);
     const payments = db.prepare('SELECT * FROM payments WHERE student_id=? AND academic_year=? ORDER BY datetime(paid_at), id').all(studentId, year);
     return { student, year, charges, adjustments, payments };
+  });
+
+  // Bulk student import (CSV / Excel paste) - single transaction
+  ipcMain.handle('students:importMany', (_e, rows) => {
+    const db = getDb();
+    if (!Array.isArray(rows) || !rows.length) throw new Error('No rows to import');
+    const ins = db.prepare(`
+      INSERT INTO students (admission_no, name, class_name, stream, boarding_type, pathway, notes)
+      VALUES (@admission_no, @name, @class_name, @stream, @boarding_type, @pathway, @notes)
+    `);
+    let added = 0;
+    const skipped = [];
+    const tx = db.transaction(() => {
+      for (const r of rows) {
+        const admission_no = String(r.admission_no || '').trim();
+        const name = String(r.name || '').trim();
+        if (!admission_no || !name) { skipped.push({ admission_no, name, reason: 'missing admission no or name' }); continue; }
+        try {
+          ins.run({
+            admission_no, name,
+            class_name: String(r.class_name || '').trim(),
+            stream: String(r.stream || '').trim(),
+            boarding_type: r.boarding_type === 'Boarding' ? 'Boarding' : 'Day',
+            pathway: String(r.pathway || '').trim(),
+            notes: String(r.notes || '').trim(),
+          });
+          added++;
+        } catch (err) {
+          skipped.push({ admission_no, name, reason: String(err.message || err) });
+        }
+      }
+    });
+    tx();
+    logAudit({ action: 'student.import', entityType: 'student', details: { added, skipped: skipped.length } });
+    return { added, skipped };
+  });
+
+  // Adjustments (waivers / discounts / bursaries)
+  ipcMain.handle('adjustments:list', (_e, { studentId, academicYear, limit = 200 } = {}) => {
+    const db = getDb();
+    const year = academicYear || getSetting('academic_year');
+    if (studentId) {
+      return db.prepare(`
+        SELECT a.*, s.name as student_name, s.admission_no
+        FROM adjustments a JOIN students s ON s.id=a.student_id
+        WHERE a.student_id=? AND a.academic_year=?
+        ORDER BY a.term, a.id DESC LIMIT ?
+      `).all(studentId, year, limit);
+    }
+    return db.prepare(`
+      SELECT a.*, s.name as student_name, s.admission_no
+      FROM adjustments a JOIN students s ON s.id=a.student_id
+      WHERE a.academic_year=?
+      ORDER BY a.id DESC LIMIT ?
+    `).all(year, limit);
+  });
+
+  ipcMain.handle('adjustments:create', (_e, payload) => {
+    const db = getDb();
+    const amount = Number(payload.amount);
+    if (!payload.student_id) throw new Error('Student is required');
+    if (!(amount > 0)) throw new Error('Amount must be greater than 0');
+    if (!['waiver', 'discount', 'bursary'].includes(payload.type)) throw new Error('Type must be waiver, discount or bursary');
+    const term = Number(payload.term || 1);
+    if (![1, 2, 3].includes(term)) throw new Error('Term must be 1, 2 or 3');
+    if (!String(payload.reason || '').trim()) throw new Error('Reason is required');
+    const year = payload.academic_year || getSetting('academic_year');
+    const info = db.prepare(`
+      INSERT INTO adjustments (student_id, academic_year, term, type, amount, reason, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(payload.student_id, year, term, payload.type, amount, String(payload.reason).trim(), payload.created_by || getSetting('clerk_name', 'Accounts Clerk'));
+    logAudit({ action: 'adjustment.create', entityType: 'adjustment', entityId: info.lastInsertRowid, details: { student_id: payload.student_id, amount, type: payload.type, term, academic_year: year } });
+    return { id: info.lastInsertRowid };
+  });
+
+  ipcMain.handle('adjustments:remove', (_e, { adjustmentId, reason } = {}) => {
+    const db = getDb();
+    if (!String(reason || '').trim()) throw new Error('Removal reason is required');
+    const a = db.prepare('SELECT * FROM adjustments WHERE id=?').get(adjustmentId);
+    if (!a) throw new Error('Adjustment not found');
+    db.prepare('DELETE FROM adjustments WHERE id=?').run(adjustmentId);
+    logAudit({ action: 'adjustment.remove', entityType: 'adjustment', entityId: adjustmentId, reason: String(reason).trim(), details: { student_id: a.student_id, amount: a.amount, type: a.type } });
+    return true;
+  });
+
+  // Capitation (government funds)
+  ipcMain.handle('capitation:list', (_e, { academicYear } = {}) => {
+    const db = getDb();
+    const year = academicYear || getSetting('academic_year');
+    const rows = db.prepare('SELECT * FROM capitation WHERE academic_year=? ORDER BY received_at DESC, id DESC').all(year);
+    const received = rows.reduce((s, r) => s + Number(r.amount), 0);
+    const students = db.prepare('SELECT COUNT(*) as c FROM students WHERE is_active=1').get().c;
+    const rate = Number(getSetting('capitation_rate_per_student', '0')) || 0;
+    return { year, rows, received, expected: students * rate, students, rate };
+  });
+
+  ipcMain.handle('capitation:create', (_e, payload) => {
+    const db = getDb();
+    const amount = Number(payload.amount);
+    if (!(amount > 0)) throw new Error('Amount must be greater than 0');
+    const term = Number(payload.term || 1);
+    if (![1, 2, 3].includes(term)) throw new Error('Term must be 1, 2 or 3');
+    const year = payload.academic_year || getSetting('academic_year');
+    const info = db.prepare(`
+      INSERT INTO capitation (academic_year, term, amount, received_at, reference, note, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(year, term, amount, payload.received_at || new Date().toISOString(), String(payload.reference || '').trim(), String(payload.note || '').trim(), payload.created_by || getSetting('clerk_name', 'Accounts Clerk'));
+    logAudit({ action: 'capitation.create', entityType: 'capitation', entityId: info.lastInsertRowid, details: { amount, term, academic_year: year } });
+    return { id: info.lastInsertRowid };
+  });
+
+  ipcMain.handle('capitation:remove', (_e, { capitationId, reason } = {}) => {
+    const db = getDb();
+    if (!String(reason || '').trim()) throw new Error('Removal reason is required');
+    const c = db.prepare('SELECT * FROM capitation WHERE id=?').get(capitationId);
+    if (!c) throw new Error('Capitation entry not found');
+    db.prepare('DELETE FROM capitation WHERE id=?').run(capitationId);
+    logAudit({ action: 'capitation.remove', entityType: 'capitation', entityId: capitationId, reason: String(reason).trim(), details: { amount: c.amount } });
+    return true;
+  });
+
+  // Cashbook for one day, merged server-side so nothing is lost to row limits
+  ipcMain.handle('cashbook:day', (_e, { date } = {}) => {
+    const db = getDb();
+    const day = date || new Date().toISOString().slice(0, 10);
+    const payments = db.prepare(`
+      SELECT p.id, p.paid_at as time, p.payment_mode as mode, p.amount, p.is_void, p.void_reason,
+             p.term, p.receipt_no, s.name as student_name, s.admission_no
+      FROM payments p JOIN students s ON s.id=p.student_id
+      WHERE date(p.paid_at)=date(?)
+    `).all(day);
+    const expenses = db.prepare(`
+      SELECT id, expense_date as time, payment_mode as mode, amount, is_void, void_reason, category, note
+      FROM expenses WHERE date(expense_date)=date(?)
+    `).all(day);
+    const capitation = db.prepare(`
+      SELECT id, received_at as time, amount, reference, note FROM capitation WHERE date(received_at)=date(?)
+    `).all(day);
+    const rows = [
+      ...payments.map(p => ({
+        time: p.time, type: 'Fee Payment',
+        details: `${p.student_name} (${p.admission_no}) - Term ${p.term} - Receipt #${p.receipt_no}`,
+        mode: p.mode, in: Number(p.amount), out: 0,
+        is_void: !!p.is_void, void_reason: p.void_reason || '', kind: 'payment', id: p.id,
+      })),
+      ...expenses.map(e => ({
+        time: e.time, type: 'Expense',
+        details: `${e.category}${e.note ? ' - ' + e.note : ''}`,
+        mode: e.mode, in: 0, out: Number(e.amount),
+        is_void: !!e.is_void, void_reason: e.void_reason || '', kind: 'expense', id: e.id,
+      })),
+      ...capitation.map(c => ({
+        time: c.time, type: 'Capitation',
+        details: `${c.reference || 'Government capitation'}${c.note ? ' - ' + c.note : ''}`,
+        mode: 'Bank', in: Number(c.amount), out: 0,
+        is_void: false, void_reason: '', kind: 'capitation', id: c.id,
+      })),
+    ].sort((a, b) => new Date(a.time) - new Date(b.time));
+    const moneyIn = rows.filter(r => !r.is_void).reduce((s, r) => s + r.in, 0);
+    const moneyOut = rows.filter(r => !r.is_void).reduce((s, r) => s + r.out, 0);
+    return { day, rows, moneyIn, moneyOut, voided: rows.filter(r => r.is_void).length };
+  });
+
+  // End-of-day cash count
+  ipcMain.handle('cashCount:expected', (_e, { date } = {}) => expectedCash(date));
+
+  ipcMain.handle('cashCount:save', (_e, payload) => {
+    const db = getDb();
+    const counted = Number(payload.counted_cash);
+    if (!(counted >= 0) || payload.counted_cash === '' || payload.counted_cash == null) throw new Error('Enter the counted cash amount');
+    const day = payload.date || new Date().toISOString().slice(0, 10);
+    const { expected } = expectedCash(day);
+    const variance = counted - expected;
+    const info = db.prepare(`
+      INSERT INTO cash_counts (count_date, expected_cash, counted_cash, variance, note, created_by)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(day, expected, counted, variance, String(payload.note || '').trim(), getSetting('clerk_name', 'Accounts Clerk'));
+    logAudit({ action: 'cashCount.save', entityType: 'cash_count', entityId: info.lastInsertRowid, details: { date: day, expected, counted, variance } });
+    return { id: info.lastInsertRowid, expected, counted, variance };
+  });
+
+  ipcMain.handle('cashCount:list', (_e, { limit = 30 } = {}) => {
+    return getDb().prepare('SELECT * FROM cash_counts ORDER BY count_date DESC, id DESC LIMIT ?').all(limit);
+  });
+
+  // Audit log viewer
+  ipcMain.handle('audit:list', (_e, { limit = 200, action = '', entityType = '', date = '' } = {}) => {
+    const db = getDb();
+    const clauses = [];
+    const params = { limit };
+    if (action) { clauses.push('action LIKE @action'); params.action = `%${action}%`; }
+    if (entityType) { clauses.push('entity_type = @entityType'); params.entityType = entityType; }
+    if (date) { clauses.push('date(created_at) = date(@date)'); params.date = date; }
+    const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
+    return db.prepare(`SELECT * FROM audit_log ${where} ORDER BY id DESC LIMIT @limit`).all(params);
   });
 
   // Backup / restore

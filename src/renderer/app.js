@@ -7,10 +7,12 @@ const state = {
   students: [],
   selectedStudentId: null,
   selectedPaymentStudent: null,
+  selectedAdjStudent: null,
   lastReceipt: null,
   templates: [],
   expenses: [],
   cashbookRows: [],
+  importRows: [],
 };
 
 function money(n) {
@@ -67,6 +69,9 @@ function showScreen(name) {
     expenses: ['Expenses', 'Record money out and review recent expenses'],
     cashbook: ['Cashbook', 'Money in and money out by day'],
     reports: ['Reports', 'Arrears, collections, and expense summaries'],
+    adjustments: ['Adjustments', 'Waivers, discounts and bursaries'],
+    capitation: ['Capitation', 'Government funds expected vs received'],
+    audit: ['Audit log', 'Every recorded action, newest first'],
     settings: ['Settings', 'School details, fee templates, and backups'],
   };
   const [title, sub] = titles[name] || [name, ''];
@@ -79,6 +84,9 @@ function showScreen(name) {
   if (name === 'expenses') { loadExpenseCategories(); loadExpenses(); }
   if (name === 'cashbook') loadCashbook();
   if (name === 'reports') { /* wait for run */ }
+  if (name === 'adjustments') loadAdjustments();
+  if (name === 'capitation') loadCapitation();
+  if (name === 'audit') loadAudit();
   if (name === 'settings') loadSettingsScreen();
 }
 
@@ -366,69 +374,146 @@ function setupStudents() {
   $('btn-import-students').addEventListener('click', importStudentsCsv);
   $('btn-student-statement').addEventListener('click', printStudentStatement);
   $('btn-apply-template').addEventListener('click', applyTemplateToSelectedStudent);
+  $('btn-import-cancel').addEventListener('click', () => $('import-modal').classList.add('hidden'));
+  $('btn-import-confirm').addEventListener('click', confirmImport);
+  $('btn-download-template').addEventListener('click', downloadCsvTemplate);
 }
 
 async function importStudentsCsv() {
-  // Simple CSV import via file picker using browser input
   const input = document.createElement('input');
   input.type = 'file';
-  input.accept = '.csv,text/csv';
+  input.accept = '.csv,.tsv,.txt,text/csv,text/tab-separated-values';
   input.onchange = async () => {
     const file = input.files[0];
     if (!file) return;
     try {
-      const text = await file.text();
-      const lines = text.split(/\r?\n/).filter(l => l.trim());
-      if (lines.length < 2) throw new Error('CSV must have a header row and at least one student');
-      const header = parseCsvLine(lines[0]).map(h => h.trim().toLowerCase());
-      const idx = (name) => header.findIndex(h => h === name || h.replace(/[\s_]/g,'') === name.replace(/[\s_]/g,''));
-      const admI = idx('admission_no') >= 0 ? idx('admission_no') : idx('admno');
-      const nameI = idx('name');
-      const classI = idx('class_name') >= 0 ? idx('class_name') : idx('class');
-      if (admI < 0 || nameI < 0) throw new Error('CSV must have columns: admission_no, name (optional: class_name, stream, boarding_type, pathway)');
-      let added = 0, skipped = 0;
-      for (let i = 1; i < lines.length; i++) {
-        const cols = parseCsvLine(lines[i]);
-        const admission_no = (cols[admI] || '').trim();
-        const name = (cols[nameI] || '').trim();
-        if (!admission_no || !name) { skipped++; continue; }
-        try {
-          await window.api.students.create({
-            admission_no,
-            name,
-            class_name: classI >= 0 ? (cols[classI]||'').trim() : '',
-            stream: idx('stream') >= 0 ? (cols[idx('stream')]||'').trim() : '',
-            boarding_type: idx('boarding_type') >= 0 ? (cols[idx('boarding_type')]||'').trim() || 'Day' : 'Day',
-            pathway: idx('pathway') >= 0 ? (cols[idx('pathway')]||'').trim() : '',
-            notes: ''
-          });
-          added++;
-        } catch (e) {
-          skipped++; // likely duplicate
-        }
-      }
-      showToast(`Import done: ${added} added, ${skipped} skipped`);
-      await loadStudents($('student-search').value);
+      openImportPreview(await file.text());
     } catch (err) { showError(err); }
   };
   input.click();
 }
-function parseCsvLine(line) {
-  const out = []; let cur = ''; let inQ = false;
-  for (let i=0;i<line.length;i++) {
-    const ch = line[i];
-    if (inQ) {
-      if (ch === '"' && line[i+1] === '"') { cur += '"'; i++; }
-      else if (ch === '"') inQ = false;
-      else cur += ch;
-    } else {
-      if (ch === '"') inQ = true;
-      else if (ch === ',') { out.push(cur); cur=''; }
+
+// Parse CSV / TSV / semicolon text (an Excel copy-paste is tab-separated).
+function detectDelimiter(line) {
+  const candidates = [',', '\t', ';'];
+  let best = ',', bestCount = -1;
+  for (const d of candidates) {
+    let count = 0, inQ = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') inQ = !inQ;
+      else if (!inQ && ch === d) count++;
+    }
+    if (count > bestCount) { best = d; bestCount = count; }
+  }
+  return best;
+}
+
+function parseDelimited(text) {
+  const lines = text.split(/\r?\n/).filter(l => l.trim());
+  if (!lines.length) return { header: [], rows: [] };
+  const delim = detectDelimiter(lines[0]);
+  const parseLine = (line) => {
+    const out = []; let cur = ''; let inQ = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (inQ) {
+        if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; }
+        else if (ch === '"') inQ = false;
+        else cur += ch;
+      } else if (ch === '"') inQ = true;
+      else if (ch === delim) { out.push(cur); cur = ''; }
       else cur += ch;
     }
+    out.push(cur);
+    return out;
+  };
+  return {
+    header: parseLine(lines[0]).map(h => h.trim()),
+    rows: lines.slice(1).map(parseLine),
+  };
+}
+
+function normalizeHeader(h) {
+  return String(h || '').toLowerCase().replace(/[\s_\-.]/g, '');
+}
+
+function mapImportRows(text) {
+  const { header, rows } = parseDelimited(text);
+  const idx = (names) => header.findIndex(h => names.includes(normalizeHeader(h)));
+  const admI = idx(['admissionno', 'admno', 'admission', 'adm', 'admissionnumber']);
+  const nameI = idx(['name', 'fullname', 'studentname', 'student']);
+  const classI = idx(['classname', 'class', 'grade', 'form']);
+  const streamI = idx(['stream']);
+  const boardingI = idx(['boardingtype', 'boarding', 'type', 'dayboarding']);
+  const pathwayI = idx(['pathway']);
+  if (admI < 0 || nameI < 0) {
+    throw new Error('Could not find admission number and name columns. Expected headers like: admission_no, name, class_name, stream, boarding_type, pathway');
   }
-  out.push(cur);
-  return out;
+  return rows.map(cols => ({
+    admission_no: (cols[admI] || '').trim(),
+    name: (cols[nameI] || '').trim(),
+    class_name: classI >= 0 ? (cols[classI] || '').trim() : '',
+    stream: streamI >= 0 ? (cols[streamI] || '').trim() : '',
+    boarding_type: boardingI >= 0 && (cols[boardingI] || '').trim().toLowerCase() === 'boarding' ? 'Boarding' : 'Day',
+    pathway: pathwayI >= 0 ? (cols[pathwayI] || '').trim() : '',
+  })).filter(r => r.admission_no || r.name);
+}
+
+function openImportPreview(text) {
+  const rows = mapImportRows(text);
+  if (!rows.length) { showToast('No data rows found in the file', 'error'); return; }
+  const existing = new Set(state.students.map(s => s.admission_no));
+  state.importRows = rows.map(r => {
+    let status = 'new', reason = '';
+    if (!r.admission_no || !r.name) { status = 'error'; reason = 'missing admission no or name'; }
+    else if (existing.has(r.admission_no)) { status = 'dupe'; reason = 'duplicate admission no'; }
+    return { ...r, status, reason };
+  });
+  const counts = state.importRows.reduce((acc, r) => { acc[r.status]++; return acc; }, { new: 0, dupe: 0, error: 0 });
+  $('import-summary').textContent = `${rows.length} row(s): ${counts.new} new, ${counts.dupe} duplicate, ${counts.error} invalid. Only new rows are imported.`;
+  const tbody = $('import-table').querySelector('tbody');
+  tbody.innerHTML = state.importRows.map((r, i) => `
+    <tr class="import-${r.status}">
+      <td>${i + 1}</td>
+      <td>${escapeHtml(r.admission_no)}</td>
+      <td>${escapeHtml(r.name)}</td>
+      <td>${escapeHtml(r.class_name)}</td>
+      <td>${escapeHtml(r.boarding_type)}</td>
+      <td>${escapeHtml(r.pathway)}</td>
+      <td>${r.status === 'new' ? 'Will import' : escapeHtml(r.reason)}</td>
+    </tr>`).join('');
+  $('import-msg').textContent = '';
+  $('import-modal').classList.remove('hidden');
+}
+
+async function confirmImport() {
+  const rows = state.importRows
+    .filter(r => r.status === 'new')
+    .map(({ admission_no, name, class_name, stream, boarding_type, pathway }) => ({ admission_no, name, class_name, stream, boarding_type, pathway }));
+  if (!rows.length) { $('import-msg').textContent = 'Nothing new to import.'; return; }
+  try {
+    $('btn-import-confirm').disabled = true;
+    const res = await window.api.students.importMany(rows);
+    $('import-msg').textContent = `Imported ${res.added}, skipped ${res.skipped.length}.`;
+    showToast(`Import done: ${res.added} added`);
+    await loadStudents($('student-search').value);
+    if (res.skipped.length) {
+      $('import-summary').textContent = 'Skipped: ' + res.skipped.map(s => `${s.admission_no} (${s.reason})`).join(', ');
+    } else {
+      setTimeout(() => $('import-modal').classList.add('hidden'), 800);
+    }
+  } catch (err) { showError(err); }
+  finally { $('btn-import-confirm').disabled = false; }
+}
+
+function downloadCsvTemplate() {
+  const csv = 'admission_no,name,class_name,stream,boarding_type,pathway\n1234,Jane Doe,Grade 10 A,East,Boarding,STEM\n';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = 'students-template.csv';
+  a.click();
+  URL.revokeObjectURL(a.href);
 }
 
 /* Fee templates */
@@ -784,48 +869,13 @@ async function loadCashbook() {
   try {
     const date = $('cb-date').value || todayStr();
     $('cb-date').value = date;
-    const [payments, expenses] = await Promise.all([
-      window.api.payments.list({ limit: 500 }),
-      window.api.expenses.list({ limit: 500 }),
-    ]);
-    // filter by date
-    const rows = [];
-    for (const p of payments) {
-      if (String(p.paid_at).slice(0,10) !== date) continue;
-      rows.push({
-        time: p.paid_at,
-        type: 'Fee Payment',
-        details: `${p.student_name} (${p.admission_no}) - Term ${p.term} - Receipt #${p.receipt_no}`,
-        mode: p.payment_mode,
-        in: Number(p.amount),
-        out: 0,
-        is_void: !!p.is_void,
-        void_reason: p.void_reason,
-        kind: 'payment',
-        id: p.id,
-      });
-    }
-    for (const e of expenses) {
-      if (String(e.expense_date).slice(0,10) !== date) continue;
-      rows.push({
-        time: e.expense_date,
-        type: 'Expense',
-        details: `${e.category}${e.note ? ' — ' + e.note : ''}`,
-        mode: e.payment_mode,
-        in: 0,
-        out: Number(e.amount),
-        is_void: !!e.is_void,
-        void_reason: e.void_reason,
-        kind: 'expense',
-        id: e.id,
-      });
-    }
-    rows.sort((a,b) => new Date(a.time) - new Date(b.time));
+    const data = await window.api.cashbook.day({ date });
+    const rows = data.rows;
     state.cashbookRows = rows;
 
-    const moneyIn = rows.filter(r=>!r.is_void).reduce((s,r)=>s+r.in,0);
-    const moneyOut = rows.filter(r=>!r.is_void).reduce((s,r)=>s+r.out,0);
-    const voided = rows.filter(r=>r.is_void).length;
+    const moneyIn = data.moneyIn;
+    const moneyOut = data.moneyOut;
+    const voided = data.voided;
     $('cb-in').textContent = money(moneyIn);
     $('cb-out').textContent = money(moneyOut);
     $('cb-net').textContent = money(moneyIn - moneyOut);
@@ -834,6 +884,8 @@ async function loadCashbook() {
     const tbody = $('cashbook-table').querySelector('tbody');
     if (!rows.length) {
       tbody.innerHTML = `<tr><td colspan="8" class="muted">No entries for this date.</td></tr>`;
+      await loadCashCounts();
+      await refreshCashCountExpected();
       return;
     }
     tbody.innerHTML = rows.map(r => `
@@ -845,7 +897,11 @@ async function loadCashbook() {
         <td class="num">${r.in ? money(r.in) : ''}</td>
         <td class="num">${r.out ? money(r.out) : ''}</td>
         <td>${r.is_void ? `<span class="status-void">VOIDED</span>` : '<span class="status-ok">OK</span>'}</td>
-        <td>${!r.is_void ? `<button class="btn ghost small" data-void-kind="${r.kind}" data-void-id="${r.id}">Void</button>` : `<span class="tiny muted" title="${escapeHtml(r.void_reason||'')}">${escapeHtml(r.void_reason||'')}</span>`}</td>
+        <td>${(r.kind === 'payment' || r.kind === 'expense')
+          ? (!r.is_void
+            ? `<button class="btn ghost small" data-void-kind="${r.kind}" data-void-id="${r.id}">Void</button>`
+            : `<span class="tiny muted" title="${escapeHtml(r.void_reason || '')}">${escapeHtml(r.void_reason || '')}</span>`)
+          : ''}</td>
       </tr>
     `).join('');
     tbody.querySelectorAll('[data-void-kind]').forEach(btn => btn.addEventListener('click', async () => {
@@ -861,6 +917,48 @@ async function loadCashbook() {
         await loadDashboard();
       } catch (err) { showError(err); }
     }));
+    await loadCashCounts();
+    await refreshCashCountExpected();
+  } catch (err) { showError(err); }
+}
+
+/* Cash count */
+async function refreshCashCountExpected() {
+  const date = $('cb-date').value || todayStr();
+  const exp = await window.api.cashCount.expected({ date });
+  $('cc-expected').textContent = money(exp.expected);
+  $('cc-date-label').textContent = `Date: ${date}`;
+}
+
+async function loadCashCounts() {
+  try {
+    const rows = await window.api.cashCount.list({ limit: 30 });
+    const tbody = $('cash-counts-table').querySelector('tbody');
+    tbody.innerHTML = rows.length ? rows.map(r => `
+      <tr>
+        <td>${escapeHtml(r.count_date)}</td>
+        <td class="num">${money(r.expected_cash)}</td>
+        <td class="num">${money(r.counted_cash)}</td>
+        <td class="num" style="color:${Number(r.variance) === 0 ? 'inherit' : 'var(--danger)'};">${money(r.variance)}</td>
+        <td>${escapeHtml(r.note || '')}</td>
+      </tr>`).join('') : `<tr><td colspan="5" class="muted">No cash counts recorded yet.</td></tr>`;
+  } catch (err) { showError(err); }
+}
+
+async function saveCashCount() {
+  try {
+    const counted = $('cc-counted').value;
+    if (counted === '') throw new Error('Enter the counted cash');
+    const res = await window.api.cashCount.save({
+      date: $('cb-date').value || todayStr(),
+      counted_cash: Number(counted),
+      note: $('cc-note').value.trim(),
+    });
+    $('cc-msg').textContent = `Saved. Variance: ${money(res.variance)}`;
+    $('cc-counted').value = '';
+    $('cc-note').value = '';
+    await loadCashCounts();
+    showToast('Cash count saved');
   } catch (err) { showError(err); }
 }
 
@@ -993,6 +1091,187 @@ async function printStudentStatement() {
   } catch (err) { showError(err); }
 }
 
+/* Adjustments */
+async function loadAdjustments() {
+  try {
+    const year = state.settings.academic_year || String(new Date().getFullYear());
+    $('adj-year').value = year;
+    const rows = await window.api.adjustments.list({ academicYear: year });
+    const tbody = $('adjustments-table').querySelector('tbody');
+    tbody.innerHTML = rows.length ? rows.map(a => `
+      <tr>
+        <td>${escapeHtml(a.student_name)} <span class="muted tiny">(${escapeHtml(a.admission_no)})</span></td>
+        <td>Term ${a.term}</td>
+        <td>${escapeHtml(a.type)}</td>
+        <td class="num">${money(a.amount)}</td>
+        <td>${escapeHtml(a.reason)}</td>
+        <td><button class="btn ghost small" data-remove-adj="${a.id}">Remove</button></td>
+      </tr>`).join('') : `<tr><td colspan="6" class="muted">No adjustments for ${escapeHtml(year)}.</td></tr>`;
+    tbody.querySelectorAll('[data-remove-adj]').forEach(btn => btn.addEventListener('click', async () => {
+      const reason = prompt('Reason for removing this adjustment? (required, kept in audit log)');
+      if (!reason) return;
+      try {
+        await window.api.adjustments.remove(Number(btn.dataset.removeAdj), reason);
+        showToast('Adjustment removed');
+        await loadAdjustments();
+      } catch (err) { showError(err); }
+    }));
+  } catch (err) { showError(err); }
+}
+
+async function searchAdjStudents(query) {
+  const q = query.trim();
+  const box = $('adj-student-results');
+  if (!q) { box.classList.remove('show'); return; }
+  try {
+    const students = await window.api.students.list({ query: q, includeInactive: false });
+    box.innerHTML = students.slice(0, 8).map(s => `
+      <div class="result-item" data-id="${s.id}">
+        <div class="result-title">${escapeHtml(s.name)} <span class="muted">(${escapeHtml(s.admission_no)})</span></div>
+        <div class="result-sub">${escapeHtml(s.class_name || 'No class')}</div>
+      </div>`).join('') || `<div class="result-item"><div class="result-title">No student found</div></div>`;
+    box.classList.add('show');
+    box.querySelectorAll('.result-item[data-id]').forEach(el => el.addEventListener('click', () => {
+      const s = students.find(x => x.id === Number(el.dataset.id));
+      if (!s) return;
+      state.selectedAdjStudent = s;
+      $('adj-selected-student').classList.remove('muted');
+      $('adj-selected-student').innerHTML = `<strong>${escapeHtml(s.name)}</strong> <span class="muted">(${escapeHtml(s.admission_no)}) - ${escapeHtml(s.class_name || '')}</span>`;
+      $('adj-student-search').value = `${s.name} (${s.admission_no})`;
+      box.classList.remove('show');
+    }));
+  } catch (err) { showError(err); }
+}
+
+async function saveAdjustment() {
+  try {
+    if (!state.selectedAdjStudent) throw new Error('Select a student first');
+    const amount = Number($('adj-amount').value);
+    if (!(amount > 0)) throw new Error('Enter a valid amount');
+    const reason = $('adj-reason').value.trim();
+    if (!reason) throw new Error('Reason is required');
+    await window.api.adjustments.create({
+      student_id: state.selectedAdjStudent.id,
+      academic_year: $('adj-year').value.trim() || state.settings.academic_year,
+      term: Number($('adj-term').value),
+      type: $('adj-type').value,
+      amount,
+      reason,
+      created_by: state.settings.clerk_name || 'Accounts Clerk',
+    });
+    $('adj-amount').value = '';
+    $('adj-reason').value = '';
+    showToast('Adjustment saved');
+    await loadAdjustments();
+    if (state.selectedStudentId) refreshStudentBalance();
+  } catch (err) { showError(err); }
+}
+
+function setupAdjustments() {
+  $('adj-student-search').addEventListener('input', (e) => searchAdjStudents(e.target.value));
+  $('btn-save-adjustment').addEventListener('click', saveAdjustment);
+  $('btn-refresh-adjustments').addEventListener('click', loadAdjustments);
+}
+
+/* Capitation */
+async function loadCapitation() {
+  try {
+    const year = state.settings.academic_year || String(new Date().getFullYear());
+    $('cap-year').value = year;
+    if (!$('cap-date').value) $('cap-date').value = todayStr();
+    const data = await window.api.capitation.list({ academicYear: year });
+    $('cap-expected').textContent = money(data.expected);
+    $('cap-expected-meta').textContent = `${data.students} active student(s) x ${money(data.rate)}`;
+    $('cap-received').textContent = money(data.received);
+    $('cap-outstanding').textContent = money(Math.max(0, data.expected - data.received));
+    $('cap-rate').textContent = money(data.rate);
+    $('cap-rate-input').value = data.rate;
+    const tbody = $('capitation-table').querySelector('tbody');
+    tbody.innerHTML = data.rows.length ? data.rows.map(c => `
+      <tr>
+        <td>${fmtDate(c.received_at)}</td>
+        <td>Term ${c.term}</td>
+        <td class="num">${money(c.amount)}</td>
+        <td>${escapeHtml(c.reference || '')}</td>
+        <td><button class="btn ghost small" data-remove-cap="${c.id}">Remove</button></td>
+      </tr>`).join('') : `<tr><td colspan="5" class="muted">No capitation recorded for ${escapeHtml(year)}.</td></tr>`;
+    tbody.querySelectorAll('[data-remove-cap]').forEach(btn => btn.addEventListener('click', async () => {
+      const reason = prompt('Reason for removing this capitation entry? (required, kept in audit log)');
+      if (!reason) return;
+      try {
+        await window.api.capitation.remove(Number(btn.dataset.removeCap), reason);
+        showToast('Capitation entry removed');
+        await loadCapitation();
+      } catch (err) { showError(err); }
+    }));
+  } catch (err) { showError(err); }
+}
+
+async function saveCapitation() {
+  try {
+    const amount = Number($('cap-amount').value);
+    if (!(amount > 0)) throw new Error('Enter a valid amount');
+    const dateVal = $('cap-date').value || todayStr();
+    await window.api.capitation.create({
+      academic_year: $('cap-year').value.trim() || state.settings.academic_year,
+      term: Number($('cap-term').value),
+      amount,
+      received_at: new Date(dateVal + 'T' + new Date().toTimeString().slice(0, 8)).toISOString(),
+      reference: $('cap-ref').value.trim(),
+      note: $('cap-note').value.trim(),
+      created_by: state.settings.clerk_name || 'Accounts Clerk',
+    });
+    $('cap-amount').value = '';
+    $('cap-ref').value = '';
+    $('cap-note').value = '';
+    showToast('Capitation saved');
+    await loadCapitation();
+  } catch (err) { showError(err); }
+}
+
+async function saveCapitationRate() {
+  try {
+    const rate = Number($('cap-rate-input').value);
+    if (!(rate >= 0)) throw new Error('Enter a valid rate');
+    await window.api.settings.set('capitation_rate_per_student', String(rate));
+    await loadSettings();
+    await loadCapitation();
+    showToast('Capitation rate saved');
+  } catch (err) { showError(err); }
+}
+
+function setupCapitation() {
+  $('btn-save-capitation').addEventListener('click', saveCapitation);
+  $('btn-refresh-capitation').addEventListener('click', loadCapitation);
+  $('btn-save-cap-rate').addEventListener('click', saveCapitationRate);
+}
+
+/* Audit log */
+async function loadAudit() {
+  try {
+    const rows = await window.api.audit.list({
+      limit: 300,
+      action: $('audit-action').value.trim(),
+      entityType: $('audit-entity').value,
+      date: $('audit-date').value,
+    });
+    const tbody = $('audit-table').querySelector('tbody');
+    tbody.innerHTML = rows.length ? rows.map(a => `
+      <tr>
+        <td>${fmtDateTime(a.created_at)}</td>
+        <td>${escapeHtml(a.action)}</td>
+        <td>${escapeHtml(a.entity_type)}</td>
+        <td>${a.entity_id ?? ''}</td>
+        <td>${escapeHtml(a.reason || '')}</td>
+        <td class="tiny" title="${escapeHtml(a.details_json || '')}">${escapeHtml((a.details_json || '').slice(0, 80))}</td>
+      </tr>`).join('') : `<tr><td colspan="6" class="muted">No audit entries match.</td></tr>`;
+  } catch (err) { showError(err); }
+}
+
+function setupAudit() {
+  $('btn-run-audit').addEventListener('click', loadAudit);
+}
+
 /* Settings actions */
 function setupSettings() {
   $('btn-save-settings').addEventListener('click', saveSettings);
@@ -1043,6 +1322,7 @@ function setupCashbook() {
   $('cb-date').value = todayStr();
   $('btn-cb-load').addEventListener('click', loadCashbook);
   $('btn-cb-print').addEventListener('click', printCashbook);
+  $('btn-save-cash-count').addEventListener('click', saveCashCount);
 }
 
 function setupReports() {
@@ -1058,6 +1338,9 @@ async function init() {
   setupExpenses();
   setupCashbook();
   setupReports();
+  setupAdjustments();
+  setupCapitation();
+  setupAudit();
   setupSettings();
 
   await loadSettings();

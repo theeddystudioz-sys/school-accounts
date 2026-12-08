@@ -297,3 +297,14 @@ label .input, label select, label input:not([type="checkbox"]) { margin-top: 5px
   .cards-4 { grid-template-columns: repeat(2, minmax(0,1fr)); }
   .grid-2, .student-layout { grid-template-columns: 1fr; }
 }
+
+/* ============ Modal ============ */
+.modal {
+  position: fixed; inset: 0; background: rgba(0, 0, 0, 0.45);
+  display: flex; align-items: center; justify-content: center;
+  z-index: 1000; padding: 24px;
+}
+.modal-card { max-width: 900px; width: 100%; max-height: 85vh; display: flex; flex-direction: column; }
+.modal-card .table-wrap { overflow: auto; }
+tr.import-dupe td { color: #b45309; }
+tr.import-error td { color: #b91c1c; }

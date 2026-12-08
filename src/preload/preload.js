@@ -25,6 +25,7 @@ contextBridge.exposeInMainWorld('api', {
     create: (student) => invoke('students:create', student),
     update: (student) => invoke('students:update', student),
     balance: (opts) => invoke('students:balance', opts),
+    importMany: (rows) => invoke('students:importMany', rows),
   },
   feeTemplates: {
     list: () => invoke('feeTemplates:list'),
@@ -40,6 +41,27 @@ contextBridge.exposeInMainWorld('api', {
     list: (opts) => invoke('expenses:list', opts || {}),
     create: (payload) => invoke('expenses:create', payload),
     void: (expenseId, reason) => invoke('expenses:void', { expenseId, reason }),
+  },
+  adjustments: {
+    list: (opts) => invoke('adjustments:list', opts || {}),
+    create: (payload) => invoke('adjustments:create', payload),
+    remove: (adjustmentId, reason) => invoke('adjustments:remove', { adjustmentId, reason }),
+  },
+  capitation: {
+    list: (opts) => invoke('capitation:list', opts || {}),
+    create: (payload) => invoke('capitation:create', payload),
+    remove: (capitationId, reason) => invoke('capitation:remove', { capitationId, reason }),
+  },
+  cashbook: {
+    day: (opts) => invoke('cashbook:day', opts || {}),
+  },
+  cashCount: {
+    expected: (opts) => invoke('cashCount:expected', opts || {}),
+    save: (payload) => invoke('cashCount:save', payload),
+    list: (opts) => invoke('cashCount:list', opts || {}),
+  },
+  audit: {
+    list: (opts) => invoke('audit:list', opts || {}),
   },
   dashboard: {
     today: (opts) => invoke('dashboard:today', opts || {}),

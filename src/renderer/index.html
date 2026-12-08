@@ -46,6 +46,9 @@
         <button class="nav-item" data-screen="expenses"><span class="nav-icon">−</span>Expenses</button>
         <button class="nav-item" data-screen="cashbook"><span class="nav-icon">▤</span>Cashbook</button>
         <button class="nav-item" data-screen="reports"><span class="nav-icon">▥</span>Reports</button>
+        <button class="nav-item" data-screen="adjustments"><span class="nav-icon">±</span>Adjustments</button>
+        <button class="nav-item" data-screen="capitation"><span class="nav-icon">◫</span>Capitation</button>
+        <button class="nav-item" data-screen="audit"><span class="nav-icon">☰</span>Audit log</button>
         <button class="nav-item" data-screen="settings"><span class="nav-icon">⚙</span>Settings</button>
       </nav>
       <div class="sidebar-footer">
@@ -340,6 +343,25 @@
             </table>
           </div>
         </div>
+        <div class="card" style="margin-top:12px;">
+          <div class="card-header">
+            <h3>End-of-day cash count</h3>
+            <span class="muted tiny" id="cc-date-label"></span>
+          </div>
+          <div class="row gap" style="align-items:flex-end;flex-wrap:wrap;">
+            <label>Expected cash <strong id="cc-expected">Ksh 0</strong></label>
+            <label>Counted cash (Ksh) <input id="cc-counted" class="input" type="number" min="0" step="1" style="width:160px;" /></label>
+            <label>Note <input id="cc-note" class="input" placeholder="Optional" style="width:220px;" /></label>
+            <button class="btn primary" id="btn-save-cash-count">Save count</button>
+            <span id="cc-msg" class="muted tiny"></span>
+          </div>
+          <div class="table-wrap" style="margin-top:10px;">
+            <table class="table compact" id="cash-counts-table">
+              <thead><tr><th>Date</th><th class="num">Expected</th><th class="num">Counted</th><th class="num">Variance</th><th>Note</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
       </section>
 
       <!-- REPORTS -->
@@ -363,6 +385,154 @@
           <div class="table-wrap">
             <table class="table" id="report-table">
               <thead></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ADJUSTMENTS -->
+      <section class="screen hidden" id="screen-adjustments">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header"><h3>Add adjustment</h3></div>
+            <div class="form-stack">
+              <label>Find student
+                <input id="adj-student-search" class="input" placeholder="Type name or admission no..." autocomplete="off" />
+              </label>
+              <div id="adj-student-results" class="search-results"></div>
+              <div id="adj-selected-student" class="selected-student muted">No student selected.</div>
+              <div class="form-grid">
+                <label>Academic year <input id="adj-year" class="input" /></label>
+                <label>Term
+                  <select id="adj-term" class="input">
+                    <option value="1">Term 1</option>
+                    <option value="2">Term 2</option>
+                    <option value="3">Term 3</option>
+                  </select>
+                </label>
+                <label>Type
+                  <select id="adj-type" class="input">
+                    <option value="waiver">Waiver</option>
+                    <option value="discount">Discount</option>
+                    <option value="bursary">Bursary</option>
+                  </select>
+                </label>
+                <label>Amount (Ksh) <input id="adj-amount" class="input" type="number" min="1" step="1" /></label>
+                <label class="full">Reason <input id="adj-reason" class="input" placeholder="e.g. County bursary" /></label>
+                <div class="full row gap">
+                  <button class="btn primary" id="btn-save-adjustment">Save adjustment</button>
+                  <span id="adj-msg" class="muted tiny"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>Adjustments this year</h3>
+              <button class="btn ghost small" id="btn-refresh-adjustments">Refresh</button>
+            </div>
+            <div class="table-wrap tall">
+              <table class="table" id="adjustments-table">
+                <thead><tr><th>Student</th><th>Term</th><th>Type</th><th class="num">Amount</th><th>Reason</th><th></th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CAPITATION -->
+      <section class="screen hidden" id="screen-capitation">
+        <div class="cards cards-4">
+          <div class="card stat">
+            <div class="stat-label">Expected this year</div>
+            <div class="stat-value" id="cap-expected">Ksh 0</div>
+            <div class="stat-meta" id="cap-expected-meta"></div>
+          </div>
+          <div class="card stat">
+            <div class="stat-label">Received this year</div>
+            <div class="stat-value" id="cap-received">Ksh 0</div>
+          </div>
+          <div class="card stat">
+            <div class="stat-label">Outstanding</div>
+            <div class="stat-value" id="cap-outstanding">Ksh 0</div>
+          </div>
+          <div class="card stat">
+            <div class="stat-label">Rate per student</div>
+            <div class="stat-value" id="cap-rate">Ksh 0</div>
+            <div class="stat-meta">Editable below</div>
+          </div>
+        </div>
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header"><h3>Record capitation received</h3></div>
+            <div class="form-grid">
+              <label>Academic year <input id="cap-year" class="input" /></label>
+              <label>Term
+                <select id="cap-term" class="input">
+                  <option value="1">Term 1</option>
+                  <option value="2">Term 2</option>
+                  <option value="3">Term 3</option>
+                </select>
+              </label>
+              <label>Amount (Ksh) <input id="cap-amount" class="input" type="number" min="1" step="1" /></label>
+              <label>Date received <input id="cap-date" class="input" type="date" /></label>
+              <label>Reference <input id="cap-ref" class="input" placeholder="e.g. Ministry transfer ref" /></label>
+              <label>Note <input id="cap-note" class="input" /></label>
+              <div class="full row gap">
+                <button class="btn primary" id="btn-save-capitation">Save</button>
+                <span id="cap-msg" class="muted tiny"></span>
+              </div>
+              <div class="divider full"></div>
+              <label>Capitation rate per student / year
+                <input id="cap-rate-input" class="input" type="number" min="0" step="1" />
+              </label>
+              <div class="full"><button class="btn secondary" id="btn-save-cap-rate">Save rate</button></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>Capitation received</h3>
+              <button class="btn ghost small" id="btn-refresh-capitation">Refresh</button>
+            </div>
+            <div class="table-wrap tall">
+              <table class="table" id="capitation-table">
+                <thead><tr><th>Date</th><th>Term</th><th class="num">Amount</th><th>Reference</th><th></th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- AUDIT LOG -->
+      <section class="screen hidden" id="screen-audit">
+        <div class="card">
+          <div class="card-header">
+            <h3>Audit log</h3>
+            <div class="row gap" style="flex-wrap:wrap;">
+              <input id="audit-action" class="input" placeholder="Filter action (e.g. payment)" style="width:auto;" />
+              <select id="audit-entity" class="input" style="width:auto;">
+                <option value="">All entities</option>
+                <option value="payment">payment</option>
+                <option value="expense">expense</option>
+                <option value="student">student</option>
+                <option value="adjustment">adjustment</option>
+                <option value="capitation">capitation</option>
+                <option value="fee_template">fee_template</option>
+                <option value="setting">setting</option>
+                <option value="auth">auth</option>
+                <option value="backup">backup</option>
+                <option value="cash_count">cash_count</option>
+              </select>
+              <input id="audit-date" class="input" type="date" style="width:auto;" />
+              <button class="btn secondary small" id="btn-run-audit">Load</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="table" id="audit-table">
+              <thead><tr><th>Time</th><th>Action</th><th>Entity</th><th>ID</th><th>Reason</th><th>Details</th></tr></thead>
               <tbody></tbody>
             </table>
           </div>
@@ -457,6 +627,28 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- STUDENT IMPORT PREVIEW -->
+  <div id="import-modal" class="modal hidden">
+    <div class="modal-card card">
+      <div class="card-header">
+        <h3>Import students</h3>
+        <button class="btn ghost small" id="btn-import-cancel">Cancel</button>
+      </div>
+      <p class="muted tiny" id="import-summary"></p>
+      <div class="table-wrap tall">
+        <table class="table compact" id="import-table">
+          <thead><tr><th>#</th><th>Adm No</th><th>Name</th><th>Class</th><th>Type</th><th>Pathway</th><th>Status</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+      <div class="row gap" style="margin-top:10px; flex-wrap:wrap;">
+        <button class="btn primary" id="btn-import-confirm">Import</button>
+        <button class="btn ghost" id="btn-download-template">Download CSV template</button>
+        <span id="import-msg" class="muted tiny"></span>
+      </div>
+    </div>
   </div>
 
   <script src="./app.js"></script>
