@@ -21,8 +21,15 @@ function initDatabase(app) {
   return db;
 }
 
+// Bump this when adding a new `if (version < N)` block in migrate().
+const SCHEMA_VERSION = 1;
+
 function migrate() {
-  db.exec(`
+  const version = db.pragma('user_version', { simple: true });
+  if (version >= SCHEMA_VERSION) return;
+  const run = db.transaction(() => {
+    if (version < 1) {
+      db.exec(`
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -167,7 +174,13 @@ function migrate() {
       created_by TEXT NOT NULL DEFAULT 'clerk'
     );
     CREATE INDEX IF NOT EXISTS idx_cash_counts_date ON cash_counts(count_date);
-  `);
+      `);
+    }
+    // Future migrations go here, e.g.:
+    // if (version < 2) { db.exec(`ALTER TABLE students ADD COLUMN ...`); }
+    db.pragma(`user_version = ${SCHEMA_VERSION}`);
+  });
+  run();
 }
 
 // Sum billed charges, adjustments and valid payments for a student.

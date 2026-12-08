@@ -6,6 +6,11 @@ const { initDatabase, getDb, getSetting, setSetting, logAudit, computeBalance, c
 
 let mainWindow;
 
+const PIN_MAX_ATTEMPTS = 5;
+const PIN_LOCK_MS = 30 * 1000;
+let pinFailures = 0;
+let pinLockedUntil = 0;
+
 function createWindow() {
   const isDark = getSetting('theme', 'light') === 'dark';
   mainWindow = new BrowserWindow({
@@ -13,6 +18,9 @@ function createWindow() {
     height: 800,
     minWidth: 1100,
     minHeight: 700,
+    title: 'School Accounts',
+    icon: path.join(__dirname, '../../assets/icon.png'),
+    autoHideMenuBar: true,
     backgroundColor: isDark ? '#0e141b' : '#f6f7fb',
     webPreferences: {
       preload: path.join(__dirname, '../preload/preload.js'),
@@ -66,19 +74,18 @@ function autoBackup() {
   fs.mkdirSync(backupDir, { recursive: true });
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
   const backupPath = path.join(backupDir, `auto-backup-${ts}.db`);
-  db.backup(backupPath)
-    .then(() => {
-      setSetting('last_backup_at', new Date().toISOString());
-      // keep last 20 auto backups
-      const files = fs.readdirSync(backupDir)
-        .filter(f => f.startsWith('auto-backup-') && f.endsWith('.db'))
-        .sort()
-        .reverse();
-      for (const f of files.slice(20)) {
-        try { fs.unlinkSync(path.join(backupDir, f)); } catch {}
-      }
-    })
-    .catch((err) => console.error('Backup error:', err));
+  // Flush the WAL first so the copied file is complete and consistent.
+  db.pragma('wal_checkpoint(TRUNCATE)');
+  fs.copyFileSync(db.name, backupPath);
+  setSetting('last_backup_at', new Date().toISOString());
+  // keep last 20 auto backups
+  const files = fs.readdirSync(backupDir)
+    .filter(f => f.startsWith('auto-backup-') && f.endsWith('.db'))
+    .sort()
+    .reverse();
+  for (const f of files.slice(20)) {
+    try { fs.unlinkSync(path.join(backupDir, f)); } catch { /* ignore */ }
+  }
 }
 
 // Expected cash in the drawer for a day: cash payments received minus cash expenses paid.
@@ -137,8 +144,23 @@ function registerIpc() {
   });
 
   ipcMain.handle('auth:verifyPin', (_e, { pin }) => {
+    if (Date.now() < pinLockedUntil) {
+      const secs = Math.ceil((pinLockedUntil - Date.now()) / 1000);
+      throw new Error(`Too many wrong attempts. Try again in ${secs}s.`);
+    }
     const stored = getSetting('pin_hash', '');
-    return verifyPinHash(pin, stored);
+    const ok = verifyPinHash(pin, stored);
+    if (!ok) {
+      pinFailures++;
+      if (pinFailures >= PIN_MAX_ATTEMPTS) {
+        pinLockedUntil = Date.now() + PIN_LOCK_MS;
+        pinFailures = 0;
+        throw new Error(`Too many wrong attempts. Locked for ${PIN_LOCK_MS / 1000}s.`);
+      }
+      throw new Error(`Wrong PIN. ${PIN_MAX_ATTEMPTS - pinFailures} attempt(s) left.`);
+    }
+    pinFailures = 0;
+    return true;
   });
 
   ipcMain.handle('auth:changePin', (_e, { oldPin, newPin }) => {
@@ -715,16 +737,29 @@ function registerIpc() {
   });
 }
 
-app.whenReady().then(() => {
-  initDatabase(app);
-  registerIpc();
-  createWindow();
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!mainWindow) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
   });
-});
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
-});
+  app.whenReady().then(() => {
+    app.setAppUserModelId('ke.school.accounts');
+    initDatabase(app);
+    registerIpc();
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+}

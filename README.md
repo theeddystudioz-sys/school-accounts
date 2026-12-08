@@ -47,7 +47,12 @@ On Windows (or a configured build environment):
 ```bash
 npm run dist:win
 ```
-This produces an installer in `dist/`.
+This produces an installer in `dist/` (e.g. `School-Accounts-Setup-1.0.0.exe`).
+
+## Install (Windows)
+Run the installer from `dist/` and follow the wizard. It creates desktop and
+start-menu shortcuts. Your data lives in Electron's app-data folder and is kept
+across app updates; use **Settings → Backup** to move it to another machine.
 
 ## Data storage
 - Database: Electron app data folder (`school-accounts.db`)

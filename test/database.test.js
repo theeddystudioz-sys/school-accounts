@@ -87,6 +87,10 @@ test('foreign keys are enforced', () => {
   );
 });
 
+test('schema version is recorded for future migrations', () => {
+  assert.ok(Number(db.pragma('user_version', { simple: true })) >= 1);
+});
+
 test('capitation and cash_counts accept rows', () => {
   db.prepare("INSERT INTO capitation (academic_year, term, amount, received_at) VALUES ('2026', 1, 100000, datetime('now'))").run();
   db.prepare("INSERT INTO cash_counts (count_date, expected_cash, counted_cash, variance) VALUES ('2026-12-08', 1000, 950, -50)").run();

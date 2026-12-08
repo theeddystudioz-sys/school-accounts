@@ -1,10 +1,15 @@
 {
   "name": "school-accounts",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Offline school accounts ledger for Kenyan high school accounts clerks",
   "main": "src/main/main.js",
-  "author": "",
+  "author": "theeddystudioz",
   "license": "MIT",
+  "homepage": "https://github.com/theeddystudioz-sys/school-accounts",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/theeddystudioz-sys/school-accounts.git"
+  },
   "scripts": {
     "start": "electron .",
     "dev": "electron .",
@@ -24,6 +29,7 @@
   "build": {
     "appId": "ke.school.accounts",
     "productName": "School Accounts",
+    "artifactName": "School-Accounts-Setup-${version}.${ext}",
     "directories": {
       "output": "dist"
     },
