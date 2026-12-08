@@ -55,4 +55,4 @@ This produces an installer in `dist/`.
 - Manual backup: choose any folder (e.g. flash drive)
 
 ## Notes
-- This is an MVP foundation. Next improvements: Excel import UI polish, fee vote-head breakdown, government capitation tracking, end-of-day cash count, richer audit log screen.
+- This is an MVP foundation. Next improvements: fee vote-head breakdown and Excel (.xlsx) import support.
