@@ -30,6 +30,23 @@
     </div>
   </div>
 
+  <!-- Activation overlay -->
+  <div id="activation-screen" class="login-screen hidden">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark">SA</div>
+        <h1>Activate School Accounts</h1>
+        <p class="muted">Send this device code to the seller, then paste the activation code you receive back.</p>
+      </div>
+      <label>Device code <input id="device-code" class="input" readonly /></label>
+      <label>Activation code
+        <textarea id="activation-code" class="input" rows="3" placeholder="SA1..."></textarea>
+      </label>
+      <button class="btn primary full" id="btn-activate">Activate</button>
+      <div id="activation-error" class="error-text"></div>
+    </div>
+  </div>
+
   <div class="app" id="app-shell">
     <aside class="sidebar">
       <div class="sidebar-brand">

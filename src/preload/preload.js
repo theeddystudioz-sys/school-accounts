@@ -19,6 +19,10 @@ contextBridge.exposeInMainWorld('api', {
     verifyPin: (pin) => invoke('auth:verifyPin', { pin }),
     changePin: (oldPin, newPin) => invoke('auth:changePin', { oldPin, newPin }),
   },
+  license: {
+    status: () => invoke('license:status'),
+    activate: (code) => invoke('license:activate', { code }),
+  },
   students: {
     list: (opts) => invoke('students:list', opts || {}),
     get: (id) => invoke('students:get', { id }),

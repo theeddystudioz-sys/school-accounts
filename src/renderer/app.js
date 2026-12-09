@@ -197,6 +197,27 @@ async function initAuth() {
   $('btn-login').onclick = doLogin;
   $('login-pin').addEventListener('keydown', (e) => { if (e.key === 'Enter') doLogin(); });
 }
+/* License */
+async function initLicenseGate() {
+  const st = await window.api.license.status();
+  $('device-code').value = st.deviceCode;
+  if (st.activated) return;
+  $('activation-screen').classList.remove('hidden');
+  await new Promise((resolve) => {
+    $('btn-activate').onclick = async () => {
+      try {
+        $('activation-error').textContent = '';
+        const res = await window.api.license.activate($('activation-code').value);
+        $('activation-screen').classList.add('hidden');
+        showToast(`Activated for ${res.school || 'this school'}`);
+        resolve();
+      } catch (err) {
+        $('activation-error').textContent = err.message;
+      }
+    };
+  });
+}
+
 /* Dashboard */
 async function loadDashboard() {
   try {
@@ -1344,6 +1365,7 @@ async function init() {
   setupSettings();
 
   await loadSettings();
+  await initLicenseGate();
   await initAuth();
   await loadTemplates();
   refreshPaymentDefaults();

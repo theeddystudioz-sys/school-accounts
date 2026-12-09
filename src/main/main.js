@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const { initDatabase, getDb, getSetting, setSetting, logAudit, computeBalance, createPayment } = require('../db/database');
 const { hashPin, checkPin } = require('./pin');
+const { getDeviceCode, verifyActivation } = require('./license');
 
 let mainWindow;
 
@@ -14,7 +15,7 @@ const WRITABLE_SETTINGS = new Set([
   'school_name', 'school_address', 'school_phone', 'academic_year', 'current_term',
   'clerk_name', 'theme', 'expense_categories', 'capitation_rate_per_student',
 ]);
-const HIDDEN_SETTINGS = new Set(['pin_hash', 'pin_failed_attempts', 'pin_locked_until']);
+const HIDDEN_SETTINGS = new Set(['pin_hash', 'pin_failed_attempts', 'pin_locked_until', 'license_code']);
 
 // Defense in depth: no navigation away from the app, no popups except the
 // print windows the renderer opens (about:blank), no device permissions.
@@ -195,6 +196,24 @@ function registerIpc() {
     setSetting('pin_locked_until', '0');
     logAudit({ action: 'auth.changePin', entityType: 'auth', details: {} });
     return true;
+  });
+
+  // Licensing (offline activation bound to this device)
+  handle('license:status', () => {
+    const deviceCode = getDeviceCode();
+    const stored = getSetting('license_code', '');
+    if (!stored) return { activated: false, deviceCode };
+    const res = verifyActivation(stored, deviceCode);
+    return { activated: res.ok, deviceCode, school: res.school || '', error: res.error };
+  });
+
+  handle('license:activate', (_e, { code } = {}) => {
+    const deviceCode = getDeviceCode();
+    const res = verifyActivation(code, deviceCode);
+    if (!res.ok) throw new Error(res.error);
+    setSetting('license_code', String(code).trim());
+    logAudit({ action: 'license.activate', entityType: 'license', details: { school: res.school } });
+    return { ok: true, school: res.school };
   });
 
   // Students

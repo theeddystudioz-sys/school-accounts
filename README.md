@@ -54,6 +54,15 @@ Run the installer from `dist/` and follow the wizard. It creates desktop and
 start-menu shortcuts. Your data lives in Electron's app-data folder and is kept
 across app updates; use **Settings → Backup** to move it to another machine.
 
+## Licensing (offline activation)
+This build is device-bound. On first launch the app shows a **device code**.
+Send it to the seller after purchase; they return an **activation code**, which
+is pasted once. Licenses are Ed25519-signed and verified fully offline.
+
+Seller tooling (never shipped with the app):
+- `tools/license-private.pem` - the signing key. Keep it safe and backed up; never commit or share it.
+- `node tools/issue-license.js --device XXXX-XXXX-XXXX --school "School Name"` - prints the activation code.
+
 ## Data storage
 - Database: Electron app data folder (`school-accounts.db`)
 - Auto backups: app data `backups/` folder
