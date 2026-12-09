@@ -1,15 +1,39 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const crypto = require('crypto');
 const { initDatabase, getDb, getSetting, setSetting, logAudit, computeBalance, createPayment } = require('../db/database');
+const { hashPin, checkPin } = require('./pin');
 
 let mainWindow;
 
 const PIN_MAX_ATTEMPTS = 5;
-const PIN_LOCK_MS = 30 * 1000;
-let pinFailures = 0;
-let pinLockedUntil = 0;
+const PIN_LOCK_MS = 5 * 60 * 1000; // 5 minutes, persisted in settings across restarts
+
+// Settings the renderer may change. PIN, receipt counter, backup state etc. are main-process only.
+const WRITABLE_SETTINGS = new Set([
+  'school_name', 'school_address', 'school_phone', 'academic_year', 'current_term',
+  'clerk_name', 'theme', 'expense_categories', 'capitation_rate_per_student',
+]);
+const HIDDEN_SETTINGS = new Set(['pin_hash', 'pin_failed_attempts', 'pin_locked_until']);
+
+// Defense in depth: no navigation away from the app, no popups except the
+// print windows the renderer opens (about:blank), no device permissions.
+function hardenWebContents(contents) {
+  contents.on('will-navigate', (e, url) => {
+    if (!url.startsWith('file://')) e.preventDefault();
+  });
+  contents.setWindowOpenHandler(({ url }) => {
+    if (url === '' || url === 'about:blank') {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+        },
+      };
+    }
+    return { action: 'deny' };
+  });
+}
 
 function createWindow() {
   const isDark = getSetting('theme', 'light') === 'dark';
@@ -26,6 +50,9 @@ function createWindow() {
       preload: path.join(__dirname, '../preload/preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
+      devTools: !app.isPackaged,
+      spellcheck: false,
     },
     show: false,
   });
@@ -41,30 +68,6 @@ function createWindow() {
       console.error('Auto backup failed:', err);
     }
   });
-}
-
-const PIN_ITERATIONS = 120000;
-
-// Salted PBKDF2 hash. Format: pbkdf2$<iterations>$<salt hex>$<hash hex>
-function hashPin(pin, salt = crypto.randomBytes(16).toString('hex')) {
-  const hash = crypto.pbkdf2Sync(String(pin), salt, PIN_ITERATIONS, 32, 'sha256').toString('hex');
-  return `pbkdf2$${PIN_ITERATIONS}$${salt}$${hash}`;
-}
-
-// Verifies a PIN against the stored hash. Also accepts the legacy unsalted
-// sha256 format and transparently upgrades it to PBKDF2 on a successful match.
-function verifyPinHash(pin, stored) {
-  if (!stored) return true; // no pin set
-  if (stored.startsWith('pbkdf2$')) {
-    const [, iterations, salt, hash] = stored.split('$');
-    const candidate = crypto.pbkdf2Sync(String(pin), salt, Number(iterations), 32, 'sha256');
-    const expected = Buffer.from(hash, 'hex');
-    return candidate.length === expected.length && crypto.timingSafeEqual(candidate, expected);
-  }
-  const legacy = crypto.createHash('sha256').update(String(pin)).digest('hex');
-  const ok = legacy === stored;
-  if (ok) setSetting('pin_hash', hashPin(pin));
-  return ok;
 }
 
 function autoBackup() {
@@ -97,8 +100,18 @@ function expectedCash(date) {
   return { date: day, expected: cashIn - cashOut, cashIn, cashOut };
 }
 
+// Only the main window's renderer may call IPC; popups (print windows) cannot.
+function handle(channel, fn) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      throw new Error(`Blocked IPC call on ${channel}: untrusted sender`);
+    }
+    return fn(event, ...args);
+  });
+}
+
 function registerIpc() {
-  ipcMain.handle('app:getInfo', () => {
+  handle('app:getInfo', () => {
     return {
       version: app.getVersion(),
       userDataDir: app.getPath('userData'),
@@ -107,22 +120,26 @@ function registerIpc() {
   });
 
   // Settings
-  ipcMain.handle('settings:getAll', () => {
+  handle('settings:getAll', () => {
     const db = getDb();
     const rows = db.prepare('SELECT key, value FROM settings').all();
     const out = {};
-    for (const r of rows) out[r.key] = r.value;
+    for (const r of rows) if (!HIDDEN_SETTINGS.has(r.key)) out[r.key] = r.value;
     return out;
   });
 
-  ipcMain.handle('settings:set', (_e, { key, value }) => {
+  handle('settings:set', (_e, { key, value }) => {
+    if (!WRITABLE_SETTINGS.has(key)) throw new Error(`Setting is not writable from the app: ${key}`);
     setSetting(key, value);
     logAudit({ action: 'settings.set', entityType: 'setting', details: { key } });
     return true;
   });
 
-  ipcMain.handle('settings:setMany', (_e, entries) => {
+  handle('settings:setMany', (_e, entries) => {
     const db = getDb();
+    for (const key of Object.keys(entries)) {
+      if (!WRITABLE_SETTINGS.has(key)) throw new Error(`Setting is not writable from the app: ${key}`);
+    }
     const tx = db.transaction(() => {
       for (const [key, value] of Object.entries(entries)) setSetting(key, value);
     });
@@ -131,49 +148,57 @@ function registerIpc() {
     return true;
   });
 
-  // Auth (simple local PIN)
-  ipcMain.handle('auth:hasPin', () => {
+  // Auth (local PIN with persistent lockout)
+  handle('auth:hasPin', () => {
     return !!getSetting('pin_hash', '');
   });
 
-  ipcMain.handle('auth:setPin', (_e, { pin }) => {
+  handle('auth:setPin', (_e, { pin }) => {
     if (!pin || String(pin).length < 4) throw new Error('PIN must be at least 4 digits');
     setSetting('pin_hash', hashPin(pin));
+    setSetting('pin_failed_attempts', '0');
+    setSetting('pin_locked_until', '0');
     logAudit({ action: 'auth.setPin', entityType: 'auth', details: {} });
     return true;
   });
 
-  ipcMain.handle('auth:verifyPin', (_e, { pin }) => {
-    if (Date.now() < pinLockedUntil) {
-      const secs = Math.ceil((pinLockedUntil - Date.now()) / 1000);
+  handle('auth:verifyPin', (_e, { pin }) => {
+    const lockedUntil = Number(getSetting('pin_locked_until', '0') || 0);
+    if (Date.now() < lockedUntil) {
+      const secs = Math.ceil((lockedUntil - Date.now()) / 1000);
       throw new Error(`Too many wrong attempts. Try again in ${secs}s.`);
     }
     const stored = getSetting('pin_hash', '');
-    const ok = verifyPinHash(pin, stored);
+    const { ok, needsRehash } = checkPin(pin, stored);
     if (!ok) {
-      pinFailures++;
-      if (pinFailures >= PIN_MAX_ATTEMPTS) {
-        pinLockedUntil = Date.now() + PIN_LOCK_MS;
-        pinFailures = 0;
-        throw new Error(`Too many wrong attempts. Locked for ${PIN_LOCK_MS / 1000}s.`);
+      const fails = Number(getSetting('pin_failed_attempts', '0') || 0) + 1;
+      if (fails >= PIN_MAX_ATTEMPTS) {
+        setSetting('pin_failed_attempts', '0');
+        setSetting('pin_locked_until', String(Date.now() + PIN_LOCK_MS));
+        throw new Error(`Too many wrong attempts. Locked for ${PIN_LOCK_MS / 60000} minutes.`);
       }
-      throw new Error(`Wrong PIN. ${PIN_MAX_ATTEMPTS - pinFailures} attempt(s) left.`);
+      setSetting('pin_failed_attempts', String(fails));
+      throw new Error(`Wrong PIN. ${PIN_MAX_ATTEMPTS - fails} attempt(s) left.`);
     }
-    pinFailures = 0;
+    setSetting('pin_failed_attempts', '0');
+    setSetting('pin_locked_until', '0');
+    if (needsRehash) setSetting('pin_hash', hashPin(pin));
     return true;
   });
 
-  ipcMain.handle('auth:changePin', (_e, { oldPin, newPin }) => {
+  handle('auth:changePin', (_e, { oldPin, newPin }) => {
     const stored = getSetting('pin_hash', '');
-    if (stored && !verifyPinHash(oldPin, stored)) throw new Error('Old PIN is incorrect');
+    if (stored && !checkPin(oldPin, stored).ok) throw new Error('Old PIN is incorrect');
     if (!newPin || String(newPin).length < 4) throw new Error('New PIN must be at least 4 digits');
     setSetting('pin_hash', hashPin(newPin));
+    setSetting('pin_failed_attempts', '0');
+    setSetting('pin_locked_until', '0');
     logAudit({ action: 'auth.changePin', entityType: 'auth', details: {} });
     return true;
   });
 
   // Students
-  ipcMain.handle('students:list', (_e, { query = '', includeInactive = false } = {}) => {
+  handle('students:list', (_e, { query = '', includeInactive = false } = {}) => {
     const db = getDb();
     const q = `%${query.trim()}%`;
     const activeClause = includeInactive ? '' : 'AND is_active = 1';
@@ -186,12 +211,12 @@ function registerIpc() {
     `).all(q, q, q);
   });
 
-  ipcMain.handle('students:get', (_e, { id }) => {
+  handle('students:get', (_e, { id }) => {
     const db = getDb();
     return db.prepare('SELECT * FROM students WHERE id = ?').get(id);
   });
 
-  ipcMain.handle('students:create', (_e, student) => {
+  handle('students:create', (_e, student) => {
     const db = getDb();
     const stmt = db.prepare(`
       INSERT INTO students (admission_no, name, class_name, stream, boarding_type, pathway, notes)
@@ -210,7 +235,7 @@ function registerIpc() {
     return { id: info.lastInsertRowid };
   });
 
-  ipcMain.handle('students:update', (_e, student) => {
+  handle('students:update', (_e, student) => {
     const db = getDb();
     db.prepare(`
       UPDATE students SET admission_no=@admission_no, name=@name, class_name=@class_name, stream=@stream,
@@ -232,17 +257,17 @@ function registerIpc() {
   });
 
   // Balance summary for a student
-  ipcMain.handle('students:balance', (_e, { studentId, academicYear, term }) => {
+  handle('students:balance', (_e, { studentId, academicYear, term }) => {
     return computeBalance({ studentId, academicYear, term });
   });
 
   // Fee templates
-  ipcMain.handle('feeTemplates:list', () => {
+  handle('feeTemplates:list', () => {
     const db = getDb();
     return db.prepare('SELECT * FROM fee_templates ORDER BY academic_year DESC, name COLLATE NOCASE').all();
   });
 
-  ipcMain.handle('feeTemplates:save', (_e, t) => {
+  handle('feeTemplates:save', (_e, t) => {
     const db = getDb();
     if (t.id) {
       db.prepare(`
@@ -262,7 +287,7 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('feeTemplates:applyToStudent', (_e, { templateId, studentId, academicYear }) => {
+  handle('feeTemplates:applyToStudent', (_e, { templateId, studentId, academicYear }) => {
     const db = getDb();
     const t = db.prepare('SELECT * FROM fee_templates WHERE id=?').get(templateId);
     if (!t) throw new Error('Fee template not found');
@@ -291,7 +316,7 @@ function registerIpc() {
   });
 
   // Payments
-  ipcMain.handle('payments:list', (_e, { studentId, date, limit = 200 } = {}) => {
+  handle('payments:list', (_e, { studentId, date, limit = 200 } = {}) => {
     const db = getDb();
     if (studentId) {
       return db.prepare(`
@@ -316,7 +341,7 @@ function registerIpc() {
     `).all(limit);
   });
 
-  ipcMain.handle('payments:create', (_e, payload) => {
+  handle('payments:create', (_e, payload) => {
     const amount = Number(payload.amount);
     if (!payload.student_id) throw new Error('Student is required');
     if (!(amount > 0)) throw new Error('Amount must be greater than 0');
@@ -327,7 +352,7 @@ function registerIpc() {
     return createPayment({ ...payload, amount });
   });
 
-  ipcMain.handle('payments:void', (_e, { paymentId, reason }) => {
+  handle('payments:void', (_e, { paymentId, reason }) => {
     const db = getDb();
     if (!reason || !String(reason).trim()) throw new Error('Void reason is required');
     const tx = db.transaction(() => {
@@ -344,7 +369,7 @@ function registerIpc() {
   });
 
   // Expenses
-  ipcMain.handle('expenses:list', (_e, { date, limit = 200 } = {}) => {
+  handle('expenses:list', (_e, { date, limit = 200 } = {}) => {
     const db = getDb();
     if (date) {
       return db.prepare('SELECT * FROM expenses WHERE date(expense_date)=date(?) ORDER BY datetime(expense_date) DESC, id DESC LIMIT ?').all(date, limit);
@@ -352,7 +377,7 @@ function registerIpc() {
     return db.prepare('SELECT * FROM expenses ORDER BY datetime(expense_date) DESC, id DESC LIMIT ?').all(limit);
   });
 
-  ipcMain.handle('expenses:create', (_e, payload) => {
+  handle('expenses:create', (_e, payload) => {
     const db = getDb();
     const amount = Number(payload.amount);
     if (!(amount > 0)) throw new Error('Amount must be greater than 0');
@@ -373,7 +398,7 @@ function registerIpc() {
     return { id: info.lastInsertRowid };
   });
 
-  ipcMain.handle('expenses:void', (_e, { expenseId, reason }) => {
+  handle('expenses:void', (_e, { expenseId, reason }) => {
     const db = getDb();
     if (!reason || !String(reason).trim()) throw new Error('Void reason is required');
     const e = db.prepare('SELECT * FROM expenses WHERE id=?').get(expenseId);
@@ -386,7 +411,7 @@ function registerIpc() {
   });
 
   // Dashboard / summaries
-  ipcMain.handle('dashboard:today', (_e, { date }) => {
+  handle('dashboard:today', (_e, { date }) => {
     const db = getDb();
     const day = date || new Date().toISOString().slice(0, 10);
     const payments = db.prepare(`
@@ -412,7 +437,7 @@ function registerIpc() {
   });
 
   // Reports
-  ipcMain.handle('reports:arrears', (_e, { academicYear, term } = {}) => {
+  handle('reports:arrears', (_e, { academicYear, term } = {}) => {
     const db = getDb();
     const year = academicYear || getSetting('academic_year');
     const termFilter = term ? 'AND term = @term' : '';
@@ -443,7 +468,7 @@ function registerIpc() {
     return rows;
   });
 
-  ipcMain.handle('reports:collections', (_e, { date, academicYear } = {}) => {
+  handle('reports:collections', (_e, { date, academicYear } = {}) => {
     const db = getDb();
     if (date) {
       return db.prepare(`
@@ -460,7 +485,7 @@ function registerIpc() {
     `).all(year);
   });
 
-  ipcMain.handle('reports:expenses', (_e, { date, academicYear } = {}) => {
+  handle('reports:expenses', (_e, { date, academicYear } = {}) => {
     const db = getDb();
     if (date) {
       return db.prepare(`SELECT * FROM expenses WHERE date(expense_date)=date(?) ORDER BY id DESC`).all(date);
@@ -470,7 +495,7 @@ function registerIpc() {
     return db.prepare(`SELECT * FROM expenses WHERE strftime('%Y', expense_date)=? ORDER BY datetime(expense_date) DESC, id DESC LIMIT 1000`).all(String(year));
   });
 
-  ipcMain.handle('reports:studentStatement', (_e, { studentId, academicYear } = {}) => {
+  handle('reports:studentStatement', (_e, { studentId, academicYear } = {}) => {
     const db = getDb();
     const year = academicYear || getSetting('academic_year');
     const student = db.prepare('SELECT * FROM students WHERE id=?').get(studentId);
@@ -481,7 +506,7 @@ function registerIpc() {
   });
 
   // Bulk student import (CSV / Excel paste) - single transaction
-  ipcMain.handle('students:importMany', (_e, rows) => {
+  handle('students:importMany', (_e, rows) => {
     const db = getDb();
     if (!Array.isArray(rows) || !rows.length) throw new Error('No rows to import');
     const ins = db.prepare(`
@@ -516,7 +541,7 @@ function registerIpc() {
   });
 
   // Adjustments (waivers / discounts / bursaries)
-  ipcMain.handle('adjustments:list', (_e, { studentId, academicYear, limit = 200 } = {}) => {
+  handle('adjustments:list', (_e, { studentId, academicYear, limit = 200 } = {}) => {
     const db = getDb();
     const year = academicYear || getSetting('academic_year');
     if (studentId) {
@@ -535,7 +560,7 @@ function registerIpc() {
     `).all(year, limit);
   });
 
-  ipcMain.handle('adjustments:create', (_e, payload) => {
+  handle('adjustments:create', (_e, payload) => {
     const db = getDb();
     const amount = Number(payload.amount);
     if (!payload.student_id) throw new Error('Student is required');
@@ -553,7 +578,7 @@ function registerIpc() {
     return { id: info.lastInsertRowid };
   });
 
-  ipcMain.handle('adjustments:remove', (_e, { adjustmentId, reason } = {}) => {
+  handle('adjustments:remove', (_e, { adjustmentId, reason } = {}) => {
     const db = getDb();
     if (!String(reason || '').trim()) throw new Error('Removal reason is required');
     const a = db.prepare('SELECT * FROM adjustments WHERE id=?').get(adjustmentId);
@@ -564,7 +589,7 @@ function registerIpc() {
   });
 
   // Capitation (government funds)
-  ipcMain.handle('capitation:list', (_e, { academicYear } = {}) => {
+  handle('capitation:list', (_e, { academicYear } = {}) => {
     const db = getDb();
     const year = academicYear || getSetting('academic_year');
     const rows = db.prepare('SELECT * FROM capitation WHERE academic_year=? ORDER BY received_at DESC, id DESC').all(year);
@@ -574,7 +599,7 @@ function registerIpc() {
     return { year, rows, received, expected: students * rate, students, rate };
   });
 
-  ipcMain.handle('capitation:create', (_e, payload) => {
+  handle('capitation:create', (_e, payload) => {
     const db = getDb();
     const amount = Number(payload.amount);
     if (!(amount > 0)) throw new Error('Amount must be greater than 0');
@@ -589,7 +614,7 @@ function registerIpc() {
     return { id: info.lastInsertRowid };
   });
 
-  ipcMain.handle('capitation:remove', (_e, { capitationId, reason } = {}) => {
+  handle('capitation:remove', (_e, { capitationId, reason } = {}) => {
     const db = getDb();
     if (!String(reason || '').trim()) throw new Error('Removal reason is required');
     const c = db.prepare('SELECT * FROM capitation WHERE id=?').get(capitationId);
@@ -600,7 +625,7 @@ function registerIpc() {
   });
 
   // Cashbook for one day, merged server-side so nothing is lost to row limits
-  ipcMain.handle('cashbook:day', (_e, { date } = {}) => {
+  handle('cashbook:day', (_e, { date } = {}) => {
     const db = getDb();
     const day = date || new Date().toISOString().slice(0, 10);
     const payments = db.prepare(`
@@ -642,9 +667,9 @@ function registerIpc() {
   });
 
   // End-of-day cash count
-  ipcMain.handle('cashCount:expected', (_e, { date } = {}) => expectedCash(date));
+  handle('cashCount:expected', (_e, { date } = {}) => expectedCash(date));
 
-  ipcMain.handle('cashCount:save', (_e, payload) => {
+  handle('cashCount:save', (_e, payload) => {
     const db = getDb();
     const counted = Number(payload.counted_cash);
     if (!(counted >= 0) || payload.counted_cash === '' || payload.counted_cash == null) throw new Error('Enter the counted cash amount');
@@ -659,12 +684,12 @@ function registerIpc() {
     return { id: info.lastInsertRowid, expected, counted, variance };
   });
 
-  ipcMain.handle('cashCount:list', (_e, { limit = 30 } = {}) => {
+  handle('cashCount:list', (_e, { limit = 30 } = {}) => {
     return getDb().prepare('SELECT * FROM cash_counts ORDER BY count_date DESC, id DESC LIMIT ?').all(limit);
   });
 
   // Audit log viewer
-  ipcMain.handle('audit:list', (_e, { limit = 200, action = '', entityType = '', date = '' } = {}) => {
+  handle('audit:list', (_e, { limit = 200, action = '', entityType = '', date = '' } = {}) => {
     const db = getDb();
     const clauses = [];
     const params = { limit };
@@ -676,7 +701,7 @@ function registerIpc() {
   });
 
   // Backup / restore
-  ipcMain.handle('backup:toFolder', async () => {
+  handle('backup:toFolder', async () => {
     const db = getDb();
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
       title: 'Choose backup folder (e.g. flash drive)',
@@ -692,7 +717,7 @@ function registerIpc() {
     return { canceled: false, path: dest };
   });
 
-  ipcMain.handle('backup:restore', async () => {
+  handle('backup:restore', async () => {
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
       title: 'Select backup file to restore',
       properties: ['openFile'],
@@ -731,13 +756,11 @@ function registerIpc() {
     app.exit(0);
     return { canceled: false };
   });
-
-  ipcMain.handle('shell:openPath', async (_e, targetPath) => {
-    return shell.openPath(targetPath);
-  });
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
+
+app.on('web-contents-created', (_e, contents) => hardenWebContents(contents));
 
 if (!gotSingleInstanceLock) {
   app.quit();
@@ -750,6 +773,8 @@ if (!gotSingleInstanceLock) {
 
   app.whenReady().then(() => {
     app.setAppUserModelId('ke.school.accounts');
+    session.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+    session.defaultSession.setPermissionCheckHandler(() => false);
     initDatabase(app);
     registerIpc();
     createWindow();

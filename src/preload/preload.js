@@ -76,7 +76,4 @@ contextBridge.exposeInMainWorld('api', {
     toFolder: () => invoke('backup:toFolder'),
     restore: () => invoke('backup:restore'),
   },
-  shell: {
-    openPath: (targetPath) => invoke('shell:openPath', targetPath),
-  },
 });
